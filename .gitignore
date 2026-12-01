@@ -1,0 +1,69 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Logs / temp
+*.log
+*.tmp
+*.bak
+*.cache
+
+# Environment variables
+.env
+.env.local
+
+# Build / coverage
+build/
+dist/
+.coverage
+htmlcov/
+
+# TensorBoard
+logs/
+tensorboard_logs/
+
+# Models and artifacts
+models/*
+!models/.gitkeep
+*.h5
+*.keras
+*.pb
+*.tflite
+*.onnx
+*.pkl
+*.joblib
+
+# Runtime uploads/outputs
+uploads/*
+!uploads/.gitkeep
+outputs/*
+!outputs/.gitkeep
+
+# Large dataset images
+# (keep metadata and sample files tracked as needed)
+dataset/images/*
+dataset/images_part_1/*
+dataset/images_part_2/*
+dataset/full_dataset/*
+dataset/raw_images/*
+dataset/processed/*
+data/images/*
+
+HAM10000_images_part_1/
+HAM10000_images_part_2/
