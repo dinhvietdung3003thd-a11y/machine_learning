@@ -5,11 +5,21 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Optional, Tuple
 
+import joblib
+import numpy as np
 import pandas as pd
 import tensorflow as tf
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
 from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 from src import config
+
+CLINICAL_NUM_FEATURES = ["age"]
+CLINICAL_CAT_FEATURES = ["sex", "localization"]
+CLINICAL_FEATURES = CLINICAL_NUM_FEATURES + CLINICAL_CAT_FEATURES
 
 
 # Priority order required by project prompt.
@@ -38,10 +48,13 @@ def load_metadata() -> pd.DataFrame:
 
     df = pd.read_csv(metadata_path)
 
-    required_columns = {"image_id", "dx"}
+    required_columns = {"image_id", "dx", *CLINICAL_FEATURES}
     missing = required_columns.difference(df.columns)
     if missing:
         raise ValueError(f"Metadata is missing required columns: {sorted(missing)}")
+
+    # Giữ lại thêm các cột lâm sàng (age, sex, localization) và chuẩn hóa kiểu dữ liệu cơ bản
+    df["age"] = pd.to_numeric(df["age"], errors="coerce")
 
     print(f"Loaded metadata: {metadata_path}")
     print(f"Metadata rows: {len(df)}")
@@ -147,6 +160,56 @@ def split_dataframe(df: pd.DataFrame) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Da
     )
 
 
+def build_metadata_preprocessor() -> ColumnTransformer:
+    """Create scikit-learn ColumnTransformer for age, sex, and localization."""
+    numeric_pipeline = Pipeline(
+        steps=[
+            ("imputer", SimpleImputer(strategy="median")),
+            ("scaler", StandardScaler()),
+        ]
+    )
+    categorical_pipeline = Pipeline(
+        steps=[
+            ("imputer", SimpleImputer(strategy="constant", fill_value="unknown")),
+            ("encoder", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
+        ]
+    )
+
+    return ColumnTransformer(
+        transformers=[
+            ("age", numeric_pipeline, CLINICAL_NUM_FEATURES),
+            ("cat", categorical_pipeline, CLINICAL_CAT_FEATURES),
+        ]
+    )
+
+
+def fit_and_transform_metadata(
+    train_df: pd.DataFrame,
+    val_df: pd.DataFrame,
+    test_df: pd.DataFrame,
+    save_path: str | Path | None = config.META_PREPROCESSOR_PATH,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, int, ColumnTransformer]:
+    """
+    Fit ColumnTransformer strictly on train_df (preventing Data Leakage),
+    then transform val_df and test_df and optionally persist with joblib.
+    """
+    preprocessor = build_metadata_preprocessor()
+
+    train_meta = preprocessor.fit_transform(train_df[CLINICAL_FEATURES]).astype(np.float32)
+    val_meta = preprocessor.transform(val_df[CLINICAL_FEATURES]).astype(np.float32)
+    test_meta = preprocessor.transform(test_df[CLINICAL_FEATURES]).astype(np.float32)
+
+    meta_dim = int(train_meta.shape[1])
+
+    if save_path is not None:
+        out_path = Path(save_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        joblib.dump(preprocessor, out_path)
+        print(f"Saved metadata preprocessor to: {out_path} (meta_dim={meta_dim})")
+
+    return train_meta, val_meta, test_meta, meta_dim, preprocessor
+
+
 def preprocess_image(image_path: tf.Tensor, label: tf.Tensor) -> Tuple[tf.Tensor, tf.Tensor]:
     """Read, decode, resize, and normalize an image for model input."""
     image_bytes = tf.io.read_file(image_path)
@@ -176,27 +239,52 @@ def augment_image(image: tf.Tensor, label: tf.Tensor) -> Tuple[tf.Tensor, tf.Ten
     return image, label
 
 
+def _preprocess_multimodal(
+    image_path: tf.Tensor,
+    meta_vector: tf.Tensor,
+    label: tf.Tensor,
+) -> Tuple[dict[str, tf.Tensor], tf.Tensor]:
+    """Decode/normalize image and pair with encoded clinical metadata dictionary."""
+    image, label = preprocess_image(image_path, label)
+    meta_vector = tf.cast(meta_vector, tf.float32)
+    return {"image_input": image, "meta_input": meta_vector}, label
+
+
+def _augment_multimodal(
+    inputs: dict[str, tf.Tensor],
+    label: tf.Tensor,
+) -> Tuple[dict[str, tf.Tensor], tf.Tensor]:
+    """Apply image augmentation only to the image_input branch."""
+    augmented_image, label = augment_image(inputs["image_input"], label)
+    return {"image_input": augmented_image, "meta_input": inputs["meta_input"]}, label
+
+
 def build_tf_dataset(
     df: pd.DataFrame,
+    meta_vectors: np.ndarray,
     shuffle: bool = False,
     augment: bool = False,
 ) -> tf.data.Dataset:
-    """Build tf.data.Dataset from dataframe image_path and target columns."""
+    """
+    Build multi-modal tf.data.Dataset yielding:
+    ({'image_input': image, 'meta_input': meta_vector}, label).
+    """
     paths = df["image_path"].astype(str).tolist()
+    meta_arr = np.asarray(meta_vectors, dtype=np.float32)
     labels = df["target"].astype("int32").tolist()
 
-    dataset = tf.data.Dataset.from_tensor_slices((paths, labels))
+    dataset = tf.data.Dataset.from_tensor_slices((paths, meta_arr, labels))
 
     if shuffle:
         buffer_size = max(len(df), config.BATCH_SIZE * 4)
         dataset = dataset.shuffle(buffer_size=buffer_size, seed=config.RANDOM_SEED)
 
-    # 1. Đọc và tiền xử lý ảnh cơ bản (resize, chuẩn hóa /255.0)
-    dataset = dataset.map(preprocess_image, num_parallel_calls=tf.data.AUTOTUNE)
+    # 1. Đọc và tiền xử lý ảnh + đóng gói dictionary 2 đầu vào
+    dataset = dataset.map(_preprocess_multimodal, num_parallel_calls=tf.data.AUTOTUNE)
 
-    # 2. CHỈ tăng cường dữ liệu (Data Augmentation) cho tập Train
+    # 2. CHỈ tăng cường dữ liệu (Data Augmentation) cho nhánh image_input ở tập Train
     if augment:
-        dataset = dataset.map(augment_image, num_parallel_calls=tf.data.AUTOTUNE)
+        dataset = dataset.map(_augment_multimodal, num_parallel_calls=tf.data.AUTOTUNE)
 
     # 3. Đóng batch và prefetch song song để tối ưu tốc độ
     dataset = dataset.batch(config.BATCH_SIZE)
@@ -205,8 +293,11 @@ def build_tf_dataset(
     return dataset
 
 
-def get_datasets(return_dfs: bool = False) -> Tuple[Any, ...]:
-    """Run full data pipeline and return train/val/test tf.data datasets."""
+def get_datasets(
+    return_dfs: bool = False,
+    save_preprocessor: bool = True,
+) -> Tuple[Any, ...]:
+    """Run full multi-modal data pipeline and return (train_ds, val_ds, test_ds, meta_dim[, train_df])."""
     df = load_metadata()
     df = create_binary_target(df)
     df = add_image_paths(df)
@@ -222,21 +313,31 @@ def get_datasets(return_dfs: bool = False) -> Tuple[Any, ...]:
     print("Target distribution (test):")
     print(test_df["target"].value_counts().sort_index())
 
+    # Fit ColumnTransformer CHỈ trên train_df để tránh Data Leakage
+    save_path = config.META_PREPROCESSOR_PATH if save_preprocessor else None
+    train_meta, val_meta, test_meta, meta_dim, _ = fit_and_transform_metadata(
+        train_df=train_df,
+        val_df=val_df,
+        test_df=test_df,
+        save_path=save_path,
+    )
+
     # Chỉ bật augment=True cho train_ds, val_ds và test_ds giữ nguyên ảnh gốc
-    train_ds = build_tf_dataset(train_df, shuffle=True, augment=True)
-    val_ds = build_tf_dataset(val_df, shuffle=False, augment=False)
-    test_ds = build_tf_dataset(test_df, shuffle=False, augment=False)
+    train_ds = build_tf_dataset(train_df, train_meta, shuffle=True, augment=True)
+    val_ds = build_tf_dataset(val_df, val_meta, shuffle=False, augment=False)
+    test_ds = build_tf_dataset(test_df, test_meta, shuffle=False, augment=False)
 
     if return_dfs:
-        return train_ds, val_ds, test_ds, train_df
+        return train_ds, val_ds, test_ds, meta_dim, train_df
 
-    return train_ds, val_ds, test_ds
+    return train_ds, val_ds, test_ds, meta_dim
 
 
 if __name__ == "__main__":
-    print("Running dataset pipeline check...")
-    train_ds, val_ds, test_ds = get_datasets()
-    print("TensorFlow datasets built successfully.")
+    print("Running multi-modal dataset pipeline check...")
+    train_ds, val_ds, test_ds, meta_dim = get_datasets()
+    print("TensorFlow multi-modal datasets built successfully.")
+    print(f"Metadata feature dimension (meta_dim): {meta_dim}")
     print(f"Train dataset object: {train_ds}")
     print(f"Validation dataset object: {val_ds}")
     print(f"Test dataset object: {test_ds}")

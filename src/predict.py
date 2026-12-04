@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from pathlib import Path
 from typing import Any
 
+import joblib
 import numpy as np
+import pandas as pd
 import tensorflow as tf
 from PIL import Image, UnidentifiedImageError
 
@@ -15,6 +18,29 @@ from src import config
 
 ALLOWED_EXTENSIONS = {".png", ".jpg", ".jpeg"}
 DEFAULT_THRESHOLD = 0.5
+_CACHED_PREPROCESSOR: Any = None
+
+
+def load_optimal_threshold(
+    config_path: str | Path = config.THRESHOLD_CONFIG_PATH,
+    fallback: float = DEFAULT_THRESHOLD,
+) -> float:
+    """Load tuned optimal threshold from JSON config, falling back safely to 0.5."""
+    path = Path(config_path)
+    if not path.exists() or not path.is_file():
+        return float(fallback)
+
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        threshold = float(data["optimal_threshold"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return float(fallback)
+
+    if not 0.0 <= threshold <= 1.0:
+        return float(fallback)
+
+    return threshold
 
 
 def load_trained_model() -> tf.keras.Model:
@@ -28,6 +54,73 @@ def load_trained_model() -> tf.keras.Model:
         return tf.keras.models.load_model(str(model_path))
     except Exception as exc:  # pragma: no cover - defensive for runtime env/model issues
         raise RuntimeError(f"Failed to load model from {model_path}: {exc}") from exc
+
+
+def is_multimodal_model(model: tf.keras.Model) -> bool:
+    """Return True if the model expects both image_input and meta_input."""
+    if isinstance(model.input, dict):
+        return "meta_input" in model.input
+    return isinstance(model.inputs, list) and len(model.inputs) > 1
+
+
+def load_meta_preprocessor(
+    preprocessor_path: str | Path = config.META_PREPROCESSOR_PATH,
+) -> Any:
+    """Load fitted scikit-learn ColumnTransformer from models/meta_preprocessor.joblib."""
+    global _CACHED_PREPROCESSOR
+
+    path = Path(preprocessor_path)
+    if path == Path(config.META_PREPROCESSOR_PATH) and _CACHED_PREPROCESSOR is not None:
+        return _CACHED_PREPROCESSOR
+
+    if not path.exists() or not path.is_file():
+        raise FileNotFoundError(
+            f"Metadata preprocessor not found at: {path}. Please run python -m src.train first."
+        )
+
+    try:
+        preprocessor = joblib.load(path)
+    except Exception as exc:
+        raise RuntimeError(f"Failed to load metadata preprocessor from {path}: {exc}") from exc
+
+    if path == Path(config.META_PREPROCESSOR_PATH):
+        _CACHED_PREPROCESSOR = preprocessor
+    return preprocessor
+
+
+def preprocess_metadata(
+    age: float | int | str | None = None,
+    sex: str | None = "unknown",
+    localization: str | None = "unknown",
+    preprocessor: Any = None,
+) -> np.ndarray:
+    """
+    Encode optional clinical metadata (age, sex, localization) into a (1, meta_dim) float32 vector
+    using the fitted ColumnTransformer. Missing values are handled by its Imputers.
+    """
+    if age is None or (isinstance(age, str) and age.strip() == ""):
+        age_val: float = float("nan")
+    else:
+        try:
+            age_val = float(age)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid age value: {age}") from exc
+        if age_val < 0 or age_val > 120:
+            raise ValueError(f"Age must be between 0 and 120, got {age_val}")
+
+    sex_val = "unknown" if sex is None or str(sex).strip() == "" else str(sex).strip().lower()
+    loc_val = (
+        "unknown"
+        if localization is None or str(localization).strip() == ""
+        else str(localization).strip().lower()
+    )
+
+    transformer = preprocessor or load_meta_preprocessor()
+    meta_df = pd.DataFrame(
+        [{"age": age_val, "sex": sex_val, "localization": loc_val}]
+    )
+    meta_vector = transformer.transform(meta_df)
+    return np.asarray(meta_vector, dtype=np.float32)
 
 
 def validate_image_path(image_path: str | Path) -> Path:
@@ -106,7 +199,7 @@ def create_tta_batch(image: np.ndarray | tf.Tensor) -> tf.Tensor:
 
 def format_prediction_result(
     malignant_probability: float,
-    threshold: float = DEFAULT_THRESHOLD,
+    threshold: float | None = None,
     uncertainty: float = 0.0,
     tta_probabilities: list[float] | None = None,
 ) -> dict[str, Any]:
@@ -118,10 +211,11 @@ def format_prediction_result(
             f"{malignant_probability}"
         )
 
+    effective_threshold = load_optimal_threshold() if threshold is None else float(threshold)
     malignant_probability = float(malignant_probability)
     benign_probability = float(1.0 - malignant_probability)
 
-    is_malignant = malignant_probability >= threshold
+    is_malignant = malignant_probability >= effective_threshold
     label = config.MALIGNANT_LABEL if is_malignant else config.BENIGN_LABEL
     prediction_name = config.CLASS_NAMES[label]
     confidence = malignant_probability if is_malignant else benign_probability
@@ -132,6 +226,7 @@ def format_prediction_result(
         "confidence": float(confidence),
         "malignant_probability": malignant_probability,
         "benign_probability": benign_probability,
+        "threshold": effective_threshold,
         "uncertainty": float(uncertainty),
     }
 
@@ -144,19 +239,43 @@ def format_prediction_result(
 def predict_image(
     image_path: str | Path,
     model: tf.keras.Model | None = None,
-    threshold: float = DEFAULT_THRESHOLD,
+    threshold: float | None = None,
     use_tta: bool = True,
+    age: float | int | str | None = None,
+    sex: str | None = "unknown",
+    localization: str | None = "unknown",
+    preprocessor: Any = None,
 ) -> dict[str, Any]:
-    """Run end-to-end prediction for a single image path with Test-Time Augmentation (TTA)."""
+    """
+    Run end-to-end prediction for a single image (plus optional clinical metadata)
+    with Test-Time Augmentation (TTA).
+    """
     inference_model = model or load_trained_model()
     image_batch = preprocess_single_image(image_path)
+    effective_threshold = load_optimal_threshold() if threshold is None else float(threshold)
+    multimodal = is_multimodal_model(inference_model)
+
+    if multimodal:
+        meta_vector = preprocess_metadata(
+            age=age,
+            sex=sex,
+            localization=localization,
+            preprocessor=preprocessor,
+        )
 
     if use_tta:
         # 1. Tạo batch 4 ảnh bằng Test-Time Augmentation (Gốc, Lật ngang, Lật dọc, Xoay 90 độ)
-        tta_batch = create_tta_batch(image_batch)
+        tta_images = create_tta_batch(image_batch)
 
-        # 2. Đưa cả batch 4 ảnh vào model.predict() trong một lần gọi duy nhất
-        probabilities = inference_model.predict(tta_batch, verbose=0).reshape(-1)
+        if multimodal:
+            # Nhân bản meta_vector thành batch 4 dòng tương ứng
+            tta_meta = np.repeat(meta_vector, 4, axis=0)
+            model_inputs: Any = {"image_input": tta_images, "meta_input": tta_meta}
+        else:
+            model_inputs = tta_images
+
+        # 2. Đưa cả batch 4 mẫu vào model.predict() trong một lần gọi duy nhất
+        probabilities = inference_model.predict(model_inputs, verbose=0).reshape(-1)
         if probabilities.size == 0:
             raise RuntimeError("Model returned empty predictions.")
 
@@ -167,7 +286,12 @@ def predict_image(
         uncertainty = float(np.std(probabilities))
         tta_probs = probabilities.tolist()
     else:
-        probabilities = inference_model.predict(image_batch, verbose=0).reshape(-1)
+        if multimodal:
+            model_inputs = {"image_input": image_batch, "meta_input": meta_vector}
+        else:
+            model_inputs = image_batch
+
+        probabilities = inference_model.predict(model_inputs, verbose=0).reshape(-1)
         if probabilities.size == 0:
             raise RuntimeError("Model returned empty predictions.")
 
@@ -177,7 +301,7 @@ def predict_image(
 
     return format_prediction_result(
         malignant_probability=malignant_probability,
-        threshold=threshold,
+        threshold=effective_threshold,
         uncertainty=uncertainty,
         tta_probabilities=tta_probs,
     )
@@ -185,14 +309,25 @@ def predict_image(
 
 def main() -> int:
     """CLI entry point for image prediction."""
-    if len(sys.argv) < 2:
-        print("Usage: python -m src.predict <image_path>")
-        return 2
-
-    image_path = sys.argv[1]
+    parser = argparse.ArgumentParser(description="Skin cancer classification CLI")
+    parser.add_argument("image_path", help="Path to skin lesion image")
+    parser.add_argument("--age", type=float, default=None, help="Patient age (optional)")
+    parser.add_argument("--sex", type=str, default="unknown", help="Patient sex (male/female/unknown)")
+    parser.add_argument(
+        "--localization",
+        type=str,
+        default="unknown",
+        help="Lesion localization (e.g. back, face, lower extremity, unknown)",
+    )
+    args = parser.parse_args(sys.argv[1:])
 
     try:
-        result = predict_image(image_path, threshold=DEFAULT_THRESHOLD)
+        result = predict_image(
+            args.image_path,
+            age=args.age,
+            sex=args.sex,
+            localization=args.localization,
+        )
     except Exception as exc:
         print(f"ERROR: {exc}")
         return 1
@@ -201,6 +336,7 @@ def main() -> int:
     print(
         "Result summary: "
         f"{result['prediction']} (label={result['label']}), "
+        f"threshold={result['threshold']:.4f}, "
         f"confidence={result['confidence']:.4f}, "
         f"uncertainty={result['uncertainty']:.4f}"
     )

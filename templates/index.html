@@ -23,6 +23,57 @@
             <img id="image-preview" class="preview-image hidden" alt="Ảnh xem trước" />
           </div>
 
+          <fieldset class="clinical-fields">
+            <legend>Thông tin lâm sàng bổ sung (Tùy chọn)</legend>
+            <div class="clinical-grid">
+              <div class="form-group">
+                <label for="age">Tuổi</label>
+                <input
+                  id="age"
+                  name="age"
+                  type="number"
+                  min="0"
+                  max="120"
+                  step="1"
+                  placeholder="VD: 45 (bỏ trống nếu không rõ)"
+                  value="{{ form_data.age if form_data else '' }}"
+                />
+              </div>
+
+              <div class="form-group">
+                <label for="sex">Giới tính</label>
+                <select id="sex" name="sex">
+                  {% set cur_sex = form_data.sex if form_data else 'unknown' %}
+                  <option value="unknown" {{ 'selected' if cur_sex == 'unknown' else '' }}>Không rõ</option>
+                  <option value="male" {{ 'selected' if cur_sex == 'male' else '' }}>Nam</option>
+                  <option value="female" {{ 'selected' if cur_sex == 'female' else '' }}>Nữ</option>
+                </select>
+              </div>
+
+              <div class="form-group">
+                <label for="localization">Vị trí tổn thương</label>
+                <select id="localization" name="localization">
+                  {% set cur_loc = form_data.localization if form_data else 'unknown' %}
+                  <option value="unknown" {{ 'selected' if cur_loc == 'unknown' else '' }}>Không rõ</option>
+                  <option value="back" {{ 'selected' if cur_loc == 'back' else '' }}>Lưng (back)</option>
+                  <option value="face" {{ 'selected' if cur_loc == 'face' else '' }}>Mặt (face)</option>
+                  <option value="lower extremity" {{ 'selected' if cur_loc == 'lower extremity' else '' }}>Chi dưới (lower extremity)</option>
+                  <option value="upper extremity" {{ 'selected' if cur_loc == 'upper extremity' else '' }}>Chi trên (upper extremity)</option>
+                  <option value="neck" {{ 'selected' if cur_loc == 'neck' else '' }}>Cổ (neck)</option>
+                  <option value="trunk" {{ 'selected' if cur_loc == 'trunk' else '' }}>Thân mình (trunk)</option>
+                  <option value="chest" {{ 'selected' if cur_loc == 'chest' else '' }}>Ngực (chest)</option>
+                  <option value="abdomen" {{ 'selected' if cur_loc == 'abdomen' else '' }}>Bụng (abdomen)</option>
+                  <option value="scalp" {{ 'selected' if cur_loc == 'scalp' else '' }}>Da đầu (scalp)</option>
+                  <option value="ear" {{ 'selected' if cur_loc == 'ear' else '' }}>Tai (ear)</option>
+                  <option value="hand" {{ 'selected' if cur_loc == 'hand' else '' }}>Bàn tay (hand)</option>
+                  <option value="foot" {{ 'selected' if cur_loc == 'foot' else '' }}>Bàn chân (foot)</option>
+                  <option value="acral" {{ 'selected' if cur_loc == 'acral' else '' }}>Đầu chi (acral)</option>
+                  <option value="genital" {{ 'selected' if cur_loc == 'genital' else '' }}>Vùng sinh dục (genital)</option>
+                </select>
+              </div>
+            </div>
+          </fieldset>
+
           <button type="submit" class="btn-primary">Dự đoán</button>
         </form>
 

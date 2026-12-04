@@ -34,6 +34,10 @@ MODEL_NAME = "skin_cancer_model.keras"
 
 MODEL_PATH = MODELS_DIR / MODEL_NAME
 
+THRESHOLD_CONFIG_PATH = MODELS_DIR / "threshold_config.json"
+
+META_PREPROCESSOR_PATH = MODELS_DIR / "meta_preprocessor.joblib"
+
 # =====================================================
 # UPLOADS
 # =====================================================
@@ -83,6 +87,17 @@ BATCH_SIZE = 32
 EPOCHS = 20
 
 LEARNING_RATE = 1e-4
+
+# Two-stage Partial Fine-tuning settings
+WARMUP_EPOCHS = 6
+
+WARMUP_LEARNING_RATE = 1e-3
+
+FINETUNE_EPOCHS = 10
+
+FINETUNE_LEARNING_RATE = 1e-5
+
+NUM_LAYERS_TO_UNFREEZE = 25
 
 RANDOM_SEED = 42
 

@@ -65,6 +65,49 @@ input[type="file"] {
   color: var(--muted);
 }
 
+.clinical-fields {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px 16px;
+  background: #f9fafb;
+  margin: 4px 0;
+}
+
+.clinical-fields legend {
+  font-weight: 600;
+  font-size: 0.94rem;
+  padding: 0 6px;
+  color: var(--text);
+}
+
+.clinical-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.form-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.form-group label {
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.form-group input,
+.form-group select {
+  padding: 9px 10px;
+  border: 1px solid #d1d5db;
+  border-radius: 8px;
+  background: #ffffff;
+  font-size: 0.94rem;
+  color: var(--text);
+}
+
 .preview-wrap {
   width: 100%;
   max-width: 320px;
@@ -254,6 +297,7 @@ input[type="file"] {
 
 @media (max-width: 600px) {
   .card { padding: 18px; }
+  .clinical-grid { grid-template-columns: 1fr; }
   .metrics li {
     flex-direction: column;
     align-items: flex-start;
